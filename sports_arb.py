@@ -396,6 +396,16 @@ _STOP = {
     # NOTE: keep "open" and "wimbledon" as meaningful tournament names
 }
 
+# Tokens that carry structural/contextual meaning but are NOT entity identifiers.
+# Used to check that matches share at least one genuinely-specific token (player
+# name, team name) rather than just genre/format words.
+_STRUCTURAL_TOKENS = {
+    "women", "men", "wta", "atp", "singles", "doubles", "winner", "winners",
+    "wimbledon", "nottingham", "berlin", "miami", "madrid", "dubai", "open",
+    "grass", "hard", "clay", "court", "match", "set", "sets", "games",
+    "indian", "wells", "paris", "tokyo", "cincy", "cincinnati",
+}
+
 
 def _strip_accents(text: str) -> str:
     """Normalize unicode accents: Krejčíková → Krejcikova."""
@@ -442,8 +452,14 @@ def tournament_tag(text: str) -> str | None:
 
 def similarity(a: str, b: str) -> float:
     """
-    Jaccard similarity on token sets.
-    Returns 0 if both titles mention tournaments and they don't match.
+    Jaccard similarity on token sets with entity-specificity guard.
+
+    Returns 0 if:
+    - Both titles name different tournaments (tournament guard)
+    - The overlap is fewer than 2 tokens (single-token coincidence)
+    - Both titles contain entity-specific tokens absent from the other side
+      and the shared non-structural overlap is too thin to confirm same entity
+      (e.g. Emma Navarro vs Emma Raducanu — share "emma" but diverge on last name)
     """
     ta, tb = tournament_tag(a), tournament_tag(b)
     if ta and tb and ta != tb:
@@ -451,7 +467,20 @@ def similarity(a: str, b: str) -> float:
     sa, sb = token_set(a), token_set(b)
     if not sa or not sb:
         return 0.0
-    return len(sa & sb) / len(sa | sb)
+    overlap = sa & sb
+    if len(overlap) < 2:
+        return 0.0   # single-token coincidence; not reliable
+
+    # Entity-specificity check: if both sides carry exclusive non-structural tokens
+    # (i.e. entity identifiers unique to each side) and those identifiers outnumber
+    # the shared substantive overlap, the titles likely refer to different entities.
+    substantive_overlap = overlap - _STRUCTURAL_TOKENS
+    exclusive_k = (sa - sb) - _STRUCTURAL_TOKENS
+    exclusive_p = (sb - sa) - _STRUCTURAL_TOKENS
+    if exclusive_k and exclusive_p and len(substantive_overlap) <= min(len(exclusive_k), len(exclusive_p)):
+        return 0.0
+
+    return len(overlap) / len(sa | sb)
 
 
 def _parse_close(s: str | None) -> datetime | None:
@@ -476,6 +505,11 @@ def close_times_compatible(k_close: str | None, pm_end: str | None, window_days:
 # Cross-platform matching
 # ---------------------------------------------------------------------------
 
+def _is_matchup_market(text: str) -> bool:
+    """True when the text describes a head-to-head matchup (contains 'vs')."""
+    return bool(re.search(r'\bvs\.?\b', text, re.IGNORECASE))
+
+
 def match_markets(
     kalshi_mkts: list[dict],
     pm_mkts: list[dict],
@@ -484,16 +518,24 @@ def match_markets(
     """
     For each Kalshi market, find the best-scoring Polymarket market.
     Returns list of (kalshi_mkt, pm_mkt, score) sorted by score descending.
+
+    Contract-type guard: a tournament-winner market and a head-to-head match
+    market are NOT complementary (the same outcome isn't guaranteed to pay on
+    both). Skip any cross-type pair where one side has 'vs' and the other doesn't.
     """
     results: list[tuple[dict, dict, float]] = []
     for km in kalshi_mkts:
         # Use only the market title for matching — the series name can mislead
         # (e.g. KXWTA is labelled "WTA US Open" but also contains Wimbledon markets)
         k_text = km.get("title", "")
+        k_is_matchup = _is_matchup_market(k_text)
         best_score = threshold
         best_pm: dict | None = None
         for pm in pm_mkts:
             p_text = f"{pm.get('event_title','')} {pm.get('question','')}"
+            # Skip cross-type pairs: winner market ≠ head-to-head match market
+            if _is_matchup_market(p_text) != k_is_matchup:
+                continue
             s = similarity(k_text, p_text)
             if s > best_score and close_times_compatible(km.get("close_time"), pm.get("end_date")):
                 best_score = s
