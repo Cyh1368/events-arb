@@ -1,0 +1,18 @@
+# Credentials
+.env
+
+# Windows/WSL metadata (colon-prefixed on WSL)
+*:Zone.Identifier
+*.Zone.Identifier
+
+# Runtime data & logs
+arb_log.csv
+monitor_log.txt
+data/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
