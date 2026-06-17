@@ -68,7 +68,8 @@ CSV_FIELDS = [
 class WatchPair:
     sport:          str
     k_ticker:       str
-    pm_condition_id: str
+    pm_condition_id: str   # hex condition ID (for CSV logging)
+    pm_market_id:   str    # numeric Gamma API id (for re-fetch — conditionId is ignored by API)
     k_title:        str
     pm_question:    str
     match_score:    float
@@ -203,14 +204,21 @@ def fetch_kalshi_market_fresh(ticker: str) -> dict | None:
         return None
 
 
-def fetch_polymarket_market_fresh(condition_id: str) -> dict | None:
-    """Fetch a single Polymarket market by condition_id and return a normalised dict."""
+def fetch_polymarket_market_fresh(market_id: str) -> dict | None:
+    """
+    Fetch a single Polymarket market by its numeric Gamma API id.
+    NOTE: the Gamma API /markets endpoint ignores the conditionId/condition_id
+    params and returns unrelated markets — only the numeric 'id' param works.
+    """
     try:
-        data = sa.gamma_get("/markets", {"condition_id": condition_id, "limit": 1})
+        data = sa.gamma_get("/markets", {"id": market_id, "limit": 1})
         mkts = data if isinstance(data, list) else data.get("markets", [])
         if not mkts:
             return None
         m = mkts[0]
+        # Sanity: verify the returned market id matches what we asked for
+        if str(m.get("id","")) != str(market_id):
+            return None
         yes_ask = sa.polymarket_yes_ask(m)
         no_ask  = sa.polymarket_no_ask(m)
         return {
@@ -245,7 +253,7 @@ def monitor_scan(watchlist: list[WatchPair], min_liq: float) -> dict:
             # Carry over sport from cache
             km["sport"] = pair.km_cache.get("sport", pair.sport)
 
-        pm = fetch_polymarket_market_fresh(pair.pm_condition_id) if pair.pm_condition_id else None
+        pm = fetch_polymarket_market_fresh(pair.pm_market_id) if pair.pm_market_id else None
         if pm is None:
             pm = pair.pm_cache
         else:
@@ -260,7 +268,7 @@ def monitor_scan(watchlist: list[WatchPair], min_liq: float) -> dict:
             pm.get("yes_ask"), pm.get("no_ask"),
         )
         pm_liq = pm.get("liquidity", 0)
-        if arb and pm_liq >= min_liq:
+        if arb and pm_liq >= min_liq and arb["edge_pct"] <= 20.0:
             cross_arbs.append((pair.sport, km, pm, arb, pair.match_score))
         else:
             combos = [
@@ -312,8 +320,9 @@ def _add_pair(
 ) -> None:
     k_ticker = km.get("ticker", "")
     raw_pm   = pm.get("_raw") or pm
-    pm_cid   = raw_pm.get("conditionId") or raw_pm.get("id") or ""
-    key = (k_ticker, pm_cid)
+    pm_cid   = raw_pm.get("conditionId") or ""        # hex — for CSV only
+    pm_mid   = str(raw_pm.get("id") or "")            # numeric — used to re-fetch
+    key = (k_ticker, pm_mid or pm_cid)
     if key in seen:
         return
     seen.add(key)
@@ -323,6 +332,7 @@ def _add_pair(
         sport           = sport,
         k_ticker        = k_ticker,
         pm_condition_id = pm_cid,
+        pm_market_id    = pm_mid,
         k_title         = km.get("title", ""),
         pm_question     = pm.get("question", ""),
         match_score     = score,
