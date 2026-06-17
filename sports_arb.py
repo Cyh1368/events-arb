@@ -471,10 +471,18 @@ def similarity(a: str, b: str) -> float:
     if len(overlap) < 2:
         return 0.0   # single-token coincidence; not reliable
 
+    # Require at least one entity-specific token in the overlap.
+    # Structural/format tokens (tournament names, gender, contract format) are NOT
+    # sufficient — the shared token must be a player name, team name, or other
+    # entity identifier. This blocks non-sports markets that happen to have genre
+    # tokens like "women" or "wimbledon" in their event wrapper title.
+    substantive_overlap = overlap - _STRUCTURAL_TOKENS
+    if not substantive_overlap:
+        return 0.0
+
     # Entity-specificity check: if both sides carry exclusive non-structural tokens
     # (i.e. entity identifiers unique to each side) and those identifiers outnumber
     # the shared substantive overlap, the titles likely refer to different entities.
-    substantive_overlap = overlap - _STRUCTURAL_TOKENS
     exclusive_k = (sa - sb) - _STRUCTURAL_TOKENS
     exclusive_p = (sb - sa) - _STRUCTURAL_TOKENS
     if exclusive_k and exclusive_p and len(substantive_overlap) <= min(len(exclusive_k), len(exclusive_p)):
@@ -706,6 +714,7 @@ def print_intra_arb(platform: str, label: str, market1: dict, market2: dict | No
 
 def full_scan(
     min_edge: float = 0.0,
+    max_edge: float = 20.0,
     min_liq: float = 1.0,
     verbose: bool = False,
     progress: bool = True,
@@ -789,7 +798,8 @@ def full_scan(
                 pm.get("yes_ask"), pm.get("no_ask"),
             )
             pm_liq = pm.get("liquidity", 0)
-            if arb and arb["edge_pct"] > min_edge and pm_liq >= min_liq and score >= 0.35:
+            if (arb and arb["edge_pct"] > min_edge and arb["edge_pct"] <= max_edge
+                    and pm_liq >= min_liq and score >= 0.35):
                 all_arbs.append((sport, km, pm, arb, score))
             else:
                 all_near.append((km, pm, score, arb))

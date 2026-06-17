@@ -14,7 +14,7 @@ import json
 import queue
 import threading
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from flask import Flask, Response, stream_with_context
@@ -22,6 +22,32 @@ from flask import Flask, Response, stream_with_context
 # ---------------------------------------------------------------------------
 # URL builders
 # ---------------------------------------------------------------------------
+
+def _tte_str(iso: str | None) -> str:
+    """Return a human-readable time-to-expiry string from an ISO-8601 datetime."""
+    if not iso:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        now = datetime.now(timezone.utc)
+        delta = dt - now
+        if delta.total_seconds() <= 0:
+            return "expired"
+        total_minutes = int(delta.total_seconds() // 60)
+        days    = total_minutes // (60 * 24)
+        hours   = (total_minutes % (60 * 24)) // 60
+        minutes = total_minutes % 60
+        if days >= 14:
+            weeks = days // 7
+            return f"{weeks}w {days % 7}d"
+        if days >= 1:
+            return f"{days}d {hours}h"
+        if hours >= 1:
+            return f"{hours}h {minutes}m"
+        return f"{minutes}m"
+    except Exception:
+        return "—"
+
 
 def kalshi_url(ticker: str, event_ticker: str | None = None) -> str:
     if not ticker:
@@ -87,6 +113,8 @@ def push_scan(result: dict, scan_type: str, next_scan_utc: str | None = None) ->
         pm_market_slug = pm.get("market_slug") or (pm.get("_raw") or {}).get("slug") or ""
         pm_event_slug  = pm.get("event_slug", "")
 
+        # Expiry: use Kalshi close_time; fall back to PM end_date
+        expiry_iso = km.get("close_time") or pm.get("end_date") or ""
         row = {
             "ts":         ts[:19].replace("T", " ") + " UTC",
             "scan_type":  scan_type,
@@ -104,6 +132,8 @@ def push_scan(result: dict, scan_type: str, next_scan_utc: str | None = None) ->
             "edge_pct":   arb.get("edge_pct"),
             "liquidity":  pm.get("liquidity", 0),
             "score":      score,
+            "expires":    _tte_str(expiry_iso),
+            "expiry_iso": expiry_iso,
         }
         rows.append(row)
 
@@ -111,6 +141,7 @@ def push_scan(result: dict, scan_type: str, next_scan_utc: str | None = None) ->
     for platform, label, m1, m2, ia in result.get("intra_arbs", []):
         k_ticker       = m1.get("ticker", "") if platform == "kalshi" else ""
         k_event_ticker = m1.get("_raw", {}).get("event_ticker", "") if platform == "kalshi" else ""
+        expiry_iso = m1.get("close_time") or ""
         row = {
             "ts":         ts[:19].replace("T", " ") + " UTC",
             "scan_type":  scan_type,
@@ -128,6 +159,8 @@ def push_scan(result: dict, scan_type: str, next_scan_utc: str | None = None) ->
             "edge_pct":   ia.get("edge_pct"),
             "liquidity":  None,
             "score":      1.0,
+            "expires":    _tte_str(expiry_iso),
+            "expiry_iso": expiry_iso,
         }
         rows.append(row)
 
@@ -451,6 +484,7 @@ _HTML = """<!DOCTYPE html>
   .price { font-family: var(--font-mono); color: var(--muted); font-size: 12px; }
   .price-total { font-family: var(--font-mono); font-size: 12px; }
   .liq { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+  .tte { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
 
   /* scrollbar */
   ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -533,11 +567,12 @@ _HTML = """<!DOCTYPE html>
         <th class="num">Total</th>
         <th class="num">Edge</th>
         <th class="num">Liquidity</th>
+        <th class="num">Expires</th>
       </tr>
     </thead>
     <tbody id="arb-body">
       <tr id="empty-row">
-        <td colspan="12">
+        <td colspan="13">
           <div class="empty-state">
             <span class="emoji">📡</span>
             <p>Waiting for the first scan…</p>
@@ -643,7 +678,8 @@ function makeRow(row, isNew) {
     '<td class="num price">' + fmt(row.pm_price) + '</td>' +
     '<td class="num price-total">' + fmt(row.total_cost) + '</td>' +
     '<td class="num edge-cell ' + edgeClass(row.edge_pct) + '">' + fmtEdge(row.edge_pct) + '</td>' +
-    '<td class="num liq">' + fmtLiq(row.liquidity) + '</td>';
+    '<td class="num liq">' + fmtLiq(row.liquidity) + '</td>' +
+    '<td class="num tte">' + escHtml(row.expires || '—') + '</td>';
   return tr;
 }
 
@@ -661,7 +697,7 @@ function renderRows(rows, animate) {
   if (rows.length === 0) {
     const tr = document.createElement('tr');
     tr.id = 'empty-row';
-    tr.innerHTML = '<td colspan="12"><div class="empty-state"><span class="emoji">🔍</span><p>No arbs match the current filters.</p></div></td>';
+    tr.innerHTML = '<td colspan="13"><div class="empty-state"><span class="emoji">🔍</span><p>No arbs match the current filters.</p></div></td>';
     body.appendChild(tr);
   }
 }
@@ -685,7 +721,7 @@ function prependRows(newRows) {
   if (body.children.length === 0) {
     const tr = document.createElement('tr');
     tr.id = 'empty-row';
-    tr.innerHTML = '<td colspan="12"><div class="empty-state"><span class="emoji">🔍</span><p>No arbs match the current filters.</p></div></td>';
+    tr.innerHTML = '<td colspan="13"><div class="empty-state"><span class="emoji">🔍</span><p>No arbs match the current filters.</p></div></td>';
     body.appendChild(tr);
   }
 }
