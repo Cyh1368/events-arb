@@ -485,6 +485,8 @@ _HTML = """<!DOCTYPE html>
   .price-total { font-family: var(--font-mono); font-size: 12px; }
   .liq { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
   .tte { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: var(--accent); }
 
   /* scrollbar */
   ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -565,7 +567,7 @@ _HTML = """<!DOCTYPE html>
         <th class="num">K Price</th>
         <th class="num">PM Price</th>
         <th class="num">Total</th>
-        <th class="num">Edge</th>
+        <th class="num sortable" id="th-edge" onclick="cycleSort()">Edge <span id="sort-icon">↓</span></th>
         <th class="num">Liquidity</th>
         <th class="num">Expires</th>
       </tr>
@@ -587,7 +589,30 @@ _HTML = """<!DOCTYPE html>
 const body = document.getElementById('arb-body');
 const connPill = document.getElementById('conn-pill');
 const connLabel = document.getElementById('conn-label');
-let allRows = [];   // source of truth; re-rendered on filter change
+let allRows = [];   // source of truth; keyed map ensures one row per arb pair
+let sortMode = 'edge_desc';  // edge_desc | edge_asc | time_desc
+
+// ── Sort ─────────────────────────────────────────────────
+function rowKey(row) {
+  return (row.k_ticker || '') + '|' + (row.pm_question || '') + '|' + (row.direction || '');
+}
+
+function cycleSort() {
+  if      (sortMode === 'edge_desc') sortMode = 'edge_asc';
+  else if (sortMode === 'edge_asc')  sortMode = 'time_desc';
+  else                               sortMode = 'edge_desc';
+  const icons = { edge_desc: '↓ edge', edge_asc: '↑ edge', time_desc: '🕐 time' };
+  document.getElementById('sort-icon').textContent = icons[sortMode];
+  applyFilters();
+}
+
+function sortRows(rows) {
+  const r = rows.slice();
+  if (sortMode === 'edge_desc') r.sort((a, b) => (b.edge_pct ?? -99) - (a.edge_pct ?? -99));
+  if (sortMode === 'edge_asc')  r.sort((a, b) => (a.edge_pct ?? 99)  - (b.edge_pct ?? 99));
+  // time_desc: allRows is already newest-first (upsert preserves order of first insertion)
+  return r;
+}
 
 // ── Filters ──────────────────────────────────────────────
 const fSport  = document.getElementById('f-sport');
@@ -612,7 +637,7 @@ function matchesFilters(row) {
 }
 
 function applyFilters() {
-  const visible = allRows.filter(matchesFilters);
+  const visible = sortRows(allRows.filter(matchesFilters));
   document.getElementById('row-count').textContent = visible.length + ' rows';
   renderRows(visible, false);
 }
@@ -702,28 +727,22 @@ function renderRows(rows, animate) {
   }
 }
 
-function prependRows(newRows) {
-  // prepend to allRows, re-filter, re-render
-  allRows = newRows.concat(allRows).slice(0, 500);
-  const visible = allRows.filter(matchesFilters);
-  document.getElementById('row-count').textContent = visible.length + ' rows';
-  // Fast path: just prepend visible new rows to DOM
-  const empty = document.getElementById('empty-row');
-  if (empty) empty.remove();
-  const visNew = newRows.filter(matchesFilters);
-  if (visNew.length) {
-    const frag = document.createDocumentFragment();
-    visNew.forEach((r, i) => frag.appendChild(makeRow(r, true)));
-    body.insertBefore(frag, body.firstChild);
-    // trim DOM to 500 rows
-    while (body.children.length > 500) body.removeChild(body.lastChild);
+function upsertRows(newRows) {
+  // Upsert: update price/time for existing pairs; add genuinely new ones.
+  // This prevents the same arb from appearing as a new row every 30s.
+  const keyIndex = new Map(allRows.map((r, i) => [rowKey(r), i]));
+  const toAdd = [];
+  for (const r of newRows) {
+    const k = rowKey(r);
+    if (keyIndex.has(k)) {
+      allRows[keyIndex.get(k)] = r;  // update in-place (price may have moved)
+    } else {
+      toAdd.push(r);
+    }
   }
-  if (body.children.length === 0) {
-    const tr = document.createElement('tr');
-    tr.id = 'empty-row';
-    tr.innerHTML = '<td colspan="13"><div class="empty-state"><span class="emoji">🔍</span><p>No arbs match the current filters.</p></div></td>';
-    body.appendChild(tr);
-  }
+  // New pairs go to front; existing updated in place
+  allRows = toAdd.concat(allRows).slice(0, 500);
+  applyFilters();
 }
 
 // ── Stats update ──────────────────────────────────────────
@@ -743,11 +762,9 @@ function connect() {
     const rows = data.rows || [];
     if (data.initial) {
       allRows = rows.slice(0, 500);
-      const visible = allRows.filter(matchesFilters);
-      document.getElementById('row-count').textContent = visible.length + ' rows';
-      renderRows(visible, false);
+      applyFilters();
     } else {
-      prependRows(rows);
+      upsertRows(rows);
     }
   });
 
